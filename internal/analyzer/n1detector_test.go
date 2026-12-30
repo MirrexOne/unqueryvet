@@ -1,7 +1,6 @@
 package analyzer
 
 import (
-	"go/ast"
 	"go/parser"
 	"go/token"
 	"testing"
@@ -79,6 +78,66 @@ func getUsers(db *sql.DB, ids []int) {
 
 	if len(violations) != 0 {
 		t.Errorf("expected 0 violations, got %d", len(violations))
+	}
+}
+
+func TestN1Detector_ChunkQueries(t *testing.T) {
+	tests := []struct {
+		name string
+		loop string
+		want int
+	}{
+		{"whole chunk with ANY", `for batch := range slices.Chunk(ids, 500) {
+			db.QueryContext(ctx, "SELECT id FROM users WHERE id = ANY($1)", batch)
+		}`, 0},
+		{"whole chunk with IN", `for batch := range slices.Chunk(ids, 500) {
+			db.Query("select id from users where id in (?)", batch)
+		}`, 0},
+		{"one ID per query", `for _, id := range ids {
+			db.Query("SELECT id FROM users WHERE id IN (?)", id)
+		}`, 1},
+		{"one ID per chunk", `for batch := range slices.Chunk(ids, 1) {
+			db.Query("SELECT id FROM users WHERE id = ANY($1)", batch)
+		}`, 1},
+		{"first ID only", `for batch := range slices.Chunk(ids, 500) {
+			db.Query("SELECT id FROM users WHERE id IN (?)", batch[0])
+		}`, 1},
+		{"reassigned chunk", `for batch := range slices.Chunk(ids, 500) {
+			batch = batch[:1]
+			db.Query("SELECT id FROM users WHERE id = ANY($1)", batch)
+		}`, 1},
+		{"shadowed chunk", `for batch := range slices.Chunk(ids, 500) {
+			if batch := batch[0]; batch > 0 {
+				db.Query("SELECT id FROM users WHERE id IN (?)", batch)
+			}
+		}`, 1},
+		{"unrelated argument", `for batch := range slices.Chunk(ids, 500) {
+			db.Query("SELECT id FROM users WHERE id = ANY($1)", ids)
+		}`, 1},
+		{"no batch predicate", `for batch := range slices.Chunk(ids, 500) {
+			db.Query("SELECT id FROM users WHERE id = $1", batch)
+		}`, 1},
+		{"nested per-item query", `for batch := range slices.Chunk(ids, 500) {
+			for _, id := range batch {
+				db.Query("SELECT id FROM users WHERE id = ?", id)
+			}
+		}`, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := "package main\nimport \"slices\"\nfunc load() { " + tt.loop + " }"
+			file, err := parser.ParseFile(token.NewFileSet(), "test.go", src, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := NewN1Detector().CheckN1Queries(nil, file)
+			if len(got) != tt.want {
+				t.Errorf("got %d warnings, want %d", len(got), tt.want)
+			}
+			if got := DetectN1InAST(nil, file); len(got) != tt.want {
+				t.Errorf("editor got %d warnings, want %d", len(got), tt.want)
+			}
+		})
 	}
 }
 
@@ -208,22 +267,5 @@ func parseAndDetect(t *testing.T, src string, detector *N1Detector) []N1Violatio
 		t.Fatalf("failed to parse source: %v", err)
 	}
 
-	var violations []N1Violation
-	ast.Inspect(file, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.ForStmt:
-			if node.Body != nil {
-				violations = append(violations, detector.checkBlockForQueries(nil, node.Body, "for")...)
-			}
-			return true
-		case *ast.RangeStmt:
-			if node.Body != nil {
-				violations = append(violations, detector.checkBlockForQueries(nil, node.Body, "range")...)
-			}
-			return true
-		}
-		return true
-	})
-
-	return violations
+	return detector.CheckN1Queries(nil, file)
 }
