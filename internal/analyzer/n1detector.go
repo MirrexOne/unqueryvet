@@ -364,10 +364,8 @@ func (d *N1Detector) isRepositoryCall(call *ast.CallExpr) bool {
 func n1Suggestion(loopType string) string {
 	switch loopType {
 	case "range":
-		return "Collect all IDs before the loop, then use a single query with IN clause:\n" +
-			"  ids := make([]int, 0, len(items))\n" +
-			"  for _, item := range items { ids = append(ids, item.ID) }\n" +
-			"  db.Query(\"SELECT * FROM table WHERE id IN (?)\", ids)"
+		return "Collect the IDs first, then query only the columns you need, for example SELECT id, name FROM users WHERE id IN (...). " +
+			"Use your driver's placeholders for the IDs."
 	case "for":
 		return "Consider using batch query with IN clause or JOIN instead of querying in each iteration"
 	default:
