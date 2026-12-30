@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"strings"
 	"testing"
 )
 
@@ -32,6 +33,12 @@ func getUsers(db *sql.DB, ids []int) {
 
 	if violations[0].QueryType != "Query" {
 		t.Errorf("expected query type 'Query', got '%s'", violations[0].QueryType)
+	}
+
+	suggestion := violations[0].Suggestion
+	if !strings.Contains(suggestion, "SELECT id, name") || strings.Contains(suggestion, "SELECT *") ||
+		strings.ContainsAny(suggestion, "?$") {
+		t.Errorf("expected named columns and no driver-specific placeholders, got %q", suggestion)
 	}
 }
 
