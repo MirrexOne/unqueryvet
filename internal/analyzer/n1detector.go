@@ -3,6 +3,8 @@ package analyzer
 import (
 	"go/ast"
 	"go/token"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/analysis"
@@ -143,7 +145,7 @@ func (d *N1Detector) CheckN1Queries(pass *analysis.Pass, file *ast.File) []N1Vio
 
 			// Check the body for queries
 			if node.Body != nil {
-				violations = append(violations, d.checkBlockForQueries(pass, node.Body, "for")...)
+				violations = append(violations, d.checkBlockForQueries(node.Body, "for", "")...)
 			}
 			return true
 
@@ -154,7 +156,7 @@ func (d *N1Detector) CheckN1Queries(pass *analysis.Pass, file *ast.File) []N1Vio
 
 			// Check the body for queries
 			if node.Body != nil {
-				violations = append(violations, d.checkBlockForQueries(pass, node.Body, "range")...)
+				violations = append(violations, d.checkBlockForQueries(node.Body, "range", chunkVariable(file, node))...)
 			}
 			return true
 		}
@@ -164,15 +166,93 @@ func (d *N1Detector) CheckN1Queries(pass *analysis.Pass, file *ast.File) []N1Vio
 	return violations
 }
 
+// chunkVariable recognizes a range over slices.Chunk with a known size greater than one.
+func chunkVariable(file *ast.File, loop *ast.RangeStmt) string {
+	key, ok := loop.Key.(*ast.Ident)
+	if !ok || key.Name == "_" || loop.Tok != token.DEFINE || loop.Value != nil {
+		return ""
+	}
+	call, ok := loop.X.(*ast.CallExpr)
+	if !ok || len(call.Args) != 2 {
+		return ""
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Chunk" {
+		return ""
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	size, literal := call.Args[1].(*ast.BasicLit)
+	if !ok || !literal || size.Kind != token.INT {
+		return ""
+	}
+	if n, err := strconv.ParseUint(size.Value, 0, 64); err != nil || n <= 1 {
+		return ""
+	}
+	for _, imp := range file.Imports {
+		if imp.Path.Value != `"slices"` {
+			continue
+		}
+		name := "slices"
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		if name == pkg.Name {
+			return key.Name
+		}
+	}
+	return ""
+}
+
+var chunkPredicate = regexp.MustCompile(`(?i)(?:\bIN|=\s*ANY)\s*\(\s*(?:\?|\$1)\s*\)\s*;?\s*$`)
+
+// Require the whole chunk as the only query parameter. IN alone can still query one ID at a time.
+func isChunkQuery(call *ast.CallExpr, chunk string) bool {
+	n := len(call.Args)
+	if n < 2 {
+		return false
+	}
+	arg, ok := call.Args[n-1].(*ast.Ident)
+	if !ok || arg.Name != chunk {
+		return false
+	}
+	query, ok := call.Args[n-2].(*ast.BasicLit)
+	if !ok || query.Kind != token.STRING {
+		return false
+	}
+	sql, err := strconv.Unquote(query.Value)
+	return err == nil && chunkPredicate.MatchString(sql)
+}
+
 // checkBlockForQueries checks a block statement for SQL query calls.
-func (d *N1Detector) checkBlockForQueries(pass *analysis.Pass, block *ast.BlockStmt, loopType string) []N1Violation {
+func (d *N1Detector) checkBlockForQueries(block *ast.BlockStmt, loopType, chunk string) []N1Violation {
 	var violations []N1Violation
 
 	ast.Inspect(block, func(n ast.Node) bool {
 		// Skip nested loops - they'll be handled separately
-		switch n.(type) {
+		switch node := n.(type) {
 		case *ast.ForStmt, *ast.RangeStmt:
 			return false
+		case *ast.AssignStmt:
+			// After a write or a new binding, the name may no longer refer to the chunk.
+			if chunk != "" {
+				for _, lhs := range node.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name == chunk {
+						chunk = ""
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for _, id := range node.Names {
+				if id.Name == chunk {
+					chunk = ""
+				}
+			}
+		case *ast.Field:
+			for _, id := range node.Names {
+				if id.Name == chunk {
+					chunk = ""
+				}
+			}
 		}
 
 		call, ok := n.(*ast.CallExpr)
@@ -187,6 +267,9 @@ func (d *N1Detector) checkBlockForQueries(pass *analysis.Pass, block *ast.BlockS
 
 		// Check 1: Direct query method call
 		if d.queryMethods[methodName] {
+			if chunk != "" && isChunkQuery(call, chunk) {
+				return true
+			}
 			if v := d.checkDirectQueryCall(call, methodName, loopType); v != nil {
 				violations = append(violations, *v)
 			}
@@ -455,92 +538,5 @@ func (d *N1Detector) CheckN1QueriesNoPass(file *ast.File) []N1Violation {
 // DetectN1InAST detects N+1 query problems in an AST file without analysis.Pass.
 // This is designed for use in LSP server where we don't have a full analysis pass.
 func DetectN1InAST(fset *token.FileSet, file *ast.File) []N1Violation {
-	detector := NewN1Detector()
-	var violations []N1Violation
-
-	ast.Inspect(file, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.ForStmt:
-			detector.loopDepth++
-			defer func() { detector.loopDepth-- }()
-
-			if node.Body != nil {
-				violations = append(violations, detector.checkBlockForQueriesNoPass(node.Body, "for")...)
-			}
-			return true
-
-		case *ast.RangeStmt:
-			detector.loopDepth++
-			defer func() { detector.loopDepth-- }()
-
-			if node.Body != nil {
-				violations = append(violations, detector.checkBlockForQueriesNoPass(node.Body, "range")...)
-			}
-			return true
-		}
-		return true
-	})
-
-	return violations
-}
-
-// checkBlockForQueriesNoPass checks a block statement for SQL query calls without analysis.Pass.
-func (d *N1Detector) checkBlockForQueriesNoPass(block *ast.BlockStmt, loopType string) []N1Violation {
-	var violations []N1Violation
-
-	ast.Inspect(block, func(n ast.Node) bool {
-		switch n.(type) {
-		case *ast.ForStmt, *ast.RangeStmt:
-			return false
-		}
-
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-
-		methodName := d.getMethodName(call)
-		if methodName == "" {
-			return true
-		}
-
-		// Check 1: Direct query method call
-		if d.queryMethods[methodName] {
-			if v := d.checkDirectQueryCall(call, methodName, loopType); v != nil {
-				violations = append(violations, *v)
-			}
-			return true
-		}
-
-		// Check 2: ORM-specific method call
-		if d.ormMethods[methodName] {
-			if v := d.checkORMMethodCall(call, methodName, loopType); v != nil {
-				violations = append(violations, *v)
-			}
-			return true
-		}
-
-		// Check 3: Transaction method in loop
-		if d.transactionMethods[methodName] {
-			violations = append(violations, N1Violation{
-				Pos:        call.Pos(),
-				End:        call.End(),
-				Message:    "transaction started inside loop - consider batching operations",
-				LoopType:   loopType,
-				QueryType:  methodName,
-				Severity:   N1SeverityMedium,
-				Suggestion: "Move transaction outside the loop and batch operations, or use a single transaction for all iterations",
-			})
-			return true
-		}
-
-		// Check 4: Indirect query via function call
-		if v := d.checkIndirectQueryCall(call, methodName, loopType); v != nil {
-			violations = append(violations, *v)
-		}
-
-		return true
-	})
-
-	return violations
+	return NewN1Detector().CheckN1Queries(nil, file)
 }
